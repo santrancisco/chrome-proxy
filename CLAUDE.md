@@ -38,6 +38,12 @@ Load via `chrome://extensions` → Developer mode → Load unpacked → this fol
   auto-retries with the value named in the error; 403 `access_program_not_enabled` → needs a non-default project key), output items appended to input,
   `function_call_output` results. Every tool call always gets a result (even on Stop).
   Tools: history_overview, search_history, get_entry, grep_traffic, replay_request (approval gate), open_in_repeater.
+  Custom gateways: providers `anthropic-gw` (Messages) and `openai-gw` (Chat Completions — default, most gateways — or Responses),
+  `cfg.gateways[provider] = {baseUrl, auth: x-api-key|bearer|api-key|none, headers: "Name: value" lines, api}`; keys per provider.
+  `gatewayEndpoint` accepts bare host, `…/v1` base, or full endpoint. Gateways get no fallbacks/beta header, no region/Daybreak.
+  `postJson`: on 400/422 naming an OPTIONAL_FIELDS entry (thinking, output_config, cache_control, eager_input_streaming,
+  reasoning, reasoning_effort, tool_choice, …) drop it, retry, and remember it for the chat (`chat.dropped`). Anthropic gateway
+  answering plain JSON instead of SSE is handled. "Test" = GET `<base>/v1/models` → model datalist. http:// to non-localhost is flagged.
   Note: `wsintercept.js` was replaced by `intercept.js` (nav "Intercept", view `#view-intercept`).
   Keys in storage.session by default ("Remember key" → storage.local).
 
@@ -164,3 +170,4 @@ E2E harness used during development (not in repo): headless Chrome with `--remot
 - 2026-11-25: JWT jar + Repeater/AI auto-refresh of expired Bearer JWTs (same iss+sub). Fix: jar "seen" counted each request twice (requestWillBeSent + ExtraInfo).
 - 2026-12-01: security review vs malicious proxied sites (see Security model): cURL method quoting, preview CSP, JWT jar site
   partitioning + used/issued slots, binding payload cap, child-tab cap, pmanalysis ReDoS fixes, WS rules visibility warning. README.md added.
+- 2026-12-01: custom inference gateways (Anthropic- and OpenAI-compatible), README AI section + images/AI.png.

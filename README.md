@@ -22,9 +22,30 @@ wiped when the browser restarts.
   reaching DOM/JS sinks, with fix guidance.
 - **WebSocket control** — send or simulate frames on the page's own socket, intercept/edit/drop frames, match & replace.
 - **AI Assistant** — ask about the captured traffic (“find IDOR candidates”, “why does this request 403?”). It can search
-  history, read entries, and replay requests (each replay needs your approval). Supports Anthropic (Claude Opus 5.5 by default)
-  and OpenAI. Your API key stays in the browser.
+  history, read entries, and replay requests (each replay needs your approval). Supports Anthropic (Claude Opus 5.5 by default),
+  OpenAI, and your own inference gateway (Anthropic- or OpenAI-compatible, see below). Your API key stays in the browser.
 - **Scope & limits** — scope / excluded domains, types and extensions; caps on entries and body storage; memory panel.
+
+## AI Assistant
+
+Point it at the history and ask in plain words. It works through the captured traffic with its own tools and answers with
+links (`#587`) that jump straight to the request in HTTP History.
+
+![AI Assistant tracing a "session expired" error through the captured requests](images/AI.png)
+
+Providers (top of the AI tab):
+
+| Provider | Endpoint |
+|---|---|
+| Anthropic | `api.anthropic.com` Messages API (streaming, adaptive thinking) |
+| OpenAI | Responses API, regional endpoint + Daybreak access program |
+| Gateway (Anthropic-compatible) | `<base>/v1/messages` |
+| Gateway (OpenAI-compatible) | `<base>/v1/chat/completions` or `<base>/v1/responses` |
+
+For a gateway, set the **Base URL** (a bare host, a `…/v1` base, or the full endpoint all work), how the key is sent
+(`x-api-key`, `Authorization: Bearer`, Azure-style `api-key`, or none), and any **extra headers** (one `Name: value` per line,
+e.g. tenant or routing headers). **Test** calls `<base>/v1/models` and fills the model list. If the gateway rejects an optional
+field (thinking, reasoning effort, prompt caching…), the request is retried once without it and the chat stops sending it.
 
 ## Install
 

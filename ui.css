@@ -440,3 +440,8 @@ textarea.wsr-hs { flex: 1; min-height: 120px; resize: none; border: 0; outline: 
 .jar-tbl td { white-space: nowrap; }
 .jar-tbl td:nth-child(2) { white-space: normal; word-break: break-all; }
 .jar-tbl td.jar-act { display: flex; gap: 4px; }
+
+/* AI gateway settings */
+.ai-gw { flex-wrap: wrap; }
+.ai-gw textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: 11px var(--mono); color: var(--fg); resize: vertical; }
+.ai-gw input { background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; color: var(--fg); font: 12px var(--mono); }

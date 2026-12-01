@@ -1,5 +1,6 @@
 // AI assistant: an LLM tool-use loop over the captured history, with a replay tool.
-// Providers: Anthropic Messages API (streaming, raw HTTP) and OpenAI Responses API (raw HTTP).
+// Providers: Anthropic Messages API (streaming, raw HTTP) and OpenAI Responses API (raw HTTP), plus custom inference
+// gateways speaking either protocol (Anthropic Messages, OpenAI Responses or OpenAI Chat Completions).
 // Raw HTTP is used on purpose: this extension has no build step to bundle an SDK, and must speak to both providers.
 
 import { $, h, toast } from './dom.js';
@@ -8,7 +9,16 @@ import { compileQuery, scanBodyIndex, haystack, bodyText } from './search.js';
 import { getBody } from './db.js';
 import { replayRaw, newTab } from './repeater.js';
 
-const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openai: 'gpt-6-sol' };
+const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openai: 'gpt-6-sol', 'anthropic-gw': 'claude-opus-5-5', 'openai-gw': 'gpt-6-sol' };
+// Custom gateways: which wire protocol each provider speaks.
+const KIND = { anthropic: 'anthropic', openai: 'openai', 'anthropic-gw': 'anthropic', 'openai-gw': 'openai' };
+const isGateway = p => p.endsWith('-gw');
+const DEFAULT_GATEWAYS = {
+  'anthropic-gw': { baseUrl: '', auth: 'x-api-key', headers: '', api: 'messages' },
+  'openai-gw': { baseUrl: '', auth: 'bearer', headers: '', api: 'chat' },
+};
+// Optional request fields a gateway may not understand; dropped (once each) when the gateway's 400 names them.
+const OPTIONAL_FIELDS = ['thinking', 'output_config', 'cache_control', 'eager_input_streaming', 'reasoning', 'reasoning_effort', 'parallel_tool_calls', 'tool_choice'];
 // Daybreak is selected per request with body field access_programs.cyber (Responses API only).
 // gpt-daybreak-blue-latest is a deprecated alias; migrate saved configs away from it.
 const DEPRECATED_OPENAI_MODELS = new Set(['gpt-daybreak-blue-latest', 'gpt-daybreak-blue']);
@@ -135,14 +145,14 @@ const TOOLS = [
 
 let ctx;
 const OPENAI_HOSTS = { us: 'https://us.api.openai.com', global: 'https://api.openai.com', eu: 'https://eu.api.openai.com' };
-let cfg = { provider: 'anthropic', models: { ...DEFAULT_MODELS }, effort: 'high', approveReplays: true, remember: false, openaiRegion: 'us', daybreak: 'daybreak_blue' };
-let keys = { anthropic: '', openai: '' };
+let cfg = { provider: 'anthropic', models: { ...DEFAULT_MODELS }, effort: 'high', approveReplays: true, remember: false, openaiRegion: 'us', daybreak: 'daybreak_blue', gateways: structuredClone(DEFAULT_GATEWAYS) };
+let keys = { anthropic: '', openai: '', 'anthropic-gw': '', 'openai-gw': '' };
 let chat = null;
 let running = null; // AbortController
 let autoApprove = false;
 
 function newChat() {
-  chat = { provider: cfg.provider, model: currentModel(), messages: [], input: [] };
+  chat = { provider: cfg.provider, model: currentModel(), messages: [], input: [], cc: [] };
   autoApprove = false;
   $('#aiLog').innerHTML = '';
   $('#aiLog').append(h('div', { class: 'ai-empty' },
@@ -160,9 +170,67 @@ function newChat() {
 
 function currentModel() { return (cfg.models[cfg.provider] || DEFAULT_MODELS[cfg.provider]).trim(); }
 
+/** Endpoint for a gateway: accepts a bare origin, a ".../v1" base, or the full endpoint URL. */
+export function gatewayEndpoint(baseUrl, api) {
+  const path = { messages: '/messages', responses: '/responses', chat: '/chat/completions', models: '/models' }[api];
+  let u = String(baseUrl || '').trim().replace(/\/+$/, '');
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
+  if (api !== 'models' && u.endsWith(path)) return u;
+  u = u.replace(/\/(messages|responses|chat\/completions|models)$/, '');
+  return /\/v\d+(beta)?$/.test(u) ? u + path : u + '/v1' + path;
+}
+
+function parseHeaderLines(text) {
+  const out = {};
+  for (const line of String(text || '').split('\n')) {
+    const i = line.indexOf(':');
+    if (i > 0) { const k = line.slice(0, i).trim(), v = line.slice(i + 1).trim(); if (/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k)) out[k] = v; }
+  }
+  return out;
+}
+
+/** Auth + extra headers for the active gateway (or the official provider). */
+function authHeaders(provider, key) {
+  const g = cfg.gateways[provider];
+  const h = {};
+  if (!g) { if (KIND[provider] === 'anthropic') h['x-api-key'] = key; else h.authorization = 'Bearer ' + key; return h; }
+  if (key) {
+    if (g.auth === 'x-api-key') h['x-api-key'] = key;
+    else if (g.auth === 'api-key') h['api-key'] = key;            // Azure OpenAI style
+    else if (g.auth === 'bearer') h.authorization = 'Bearer ' + key;
+  }
+  return { ...h, ...parseHeaderLines(g.headers) };
+}
+
+/** POST JSON; when a gateway rejects an optional field by name (400/422), drop it and retry. */
+async function postJson(url, headers, body) {
+  const dropped = [];
+  chat.dropped = chat.dropped || new Set();          // fields this gateway rejected earlier in the chat: don't send again
+  for (const f of chat.dropped) dropField(body, f);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const resp = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), signal: running.signal });
+    if (resp.ok) return { resp, dropped };
+    const text = await resp.text().catch(() => '');
+    let j = {}; try { j = JSON.parse(text); } catch {}
+    const msg = String(j.error?.message || j.message || j.detail || j.error || text || '').slice(0, 2000);
+    const field = isGateway(chat.provider) && (resp.status === 400 || resp.status === 422) &&
+      OPTIONAL_FIELDS.find(f => !dropped.includes(f) && new RegExp('\\b' + f + '\\b').test(msg) && hasField(body, f));
+    if (field) { dropField(body, field); dropped.push(field); chat.dropped.add(field); continue; }
+    const err = new Error(`HTTP ${resp.status}${j.error?.code ? ' ' + j.error.code : ''}: ${msg || resp.statusText}`);
+    err.status = resp.status; err.json = j;
+    throw err;
+  }
+  throw new Error('Gateway kept rejecting the request after removing optional fields: ' + dropped.join(', '));
+}
+function hasField(body, f) { return f in body || (Array.isArray(body.tools) && body.tools.some(t => f in t)); }
+function dropField(body, f) { delete body[f]; if (Array.isArray(body.tools)) for (const t of body.tools) delete t[f]; }
+
 async function loadConfig() {
   const { aiConfig } = await chrome.storage.local.get('aiConfig');
   if (aiConfig) cfg = { ...cfg, ...aiConfig, models: { ...DEFAULT_MODELS, ...(aiConfig.models || {}) } };
+  cfg.gateways = Object.fromEntries(Object.entries(DEFAULT_GATEWAYS).map(([k, d]) => [k, { ...d, ...(aiConfig?.gateways?.[k] || {}) }]));
+  if (!(cfg.provider in KIND)) cfg.provider = 'anthropic';
   if (DEPRECATED_OPENAI_MODELS.has(cfg.models.openai)) cfg.models.openai = DEFAULT_MODELS.openai;
   const area = cfg.remember ? chrome.storage.local : chrome.storage.session;
   const { aiKeys } = await area.get('aiKeys');
@@ -181,8 +249,22 @@ export async function initAI(context) {
   const root = $('#view-ai');
   root.innerHTML = '';
   const provider = h('select', { id: 'aiProvider' },
-    h('option', { value: 'anthropic', text: 'Anthropic' }), h('option', { value: 'openai', text: 'OpenAI' }));
-  const model = h('input', { id: 'aiModel', spellcheck: 'false', style: { width: '190px' } });
+    h('option', { value: 'anthropic', text: 'Anthropic' }), h('option', { value: 'openai', text: 'OpenAI' }),
+    h('option', { value: 'anthropic-gw', text: 'Gateway (Anthropic-compatible)' }), h('option', { value: 'openai-gw', text: 'Gateway (OpenAI-compatible)' }));
+  const gwUrl = h('input', { id: 'aiGwUrl', spellcheck: 'false', placeholder: 'https://gateway.example.com/v1', style: { width: '260px' } });
+  const gwAuth = h('select', { id: 'aiGwAuth', title: 'How the key is sent' },
+    h('option', { value: 'x-api-key', text: 'x-api-key' }), h('option', { value: 'bearer', text: 'Authorization: Bearer' }),
+    h('option', { value: 'api-key', text: 'api-key (Azure)' }), h('option', { value: 'none', text: 'none (headers only)' }));
+  const gwApi = h('select', { id: 'aiGwApi', title: 'Wire protocol of the OpenAI-compatible gateway' },
+    h('option', { value: 'chat', text: 'Chat Completions' }), h('option', { value: 'responses', text: 'Responses API' }));
+  const gwHeaders = h('textarea', { id: 'aiGwHeaders', rows: 1, spellcheck: 'false', placeholder: 'Extra headers, one per line (Name: value)', style: { width: '260px' } });
+  const gwInfo = h('span', { class: 'muted small mono', id: 'aiGwInfo' });
+  const models = h('datalist', { id: 'aiModelList' });
+  const gwTest = h('button', { class: 'btn', text: 'Test', title: 'GET <base>/models with these settings (no tokens used)' });
+  const gwRow = h('div', { class: 'toolbar ai-gw' },
+    h('label', {}, 'Base URL', gwUrl), h('label', {}, 'Auth', gwAuth), h('label', { class: 'ai-gw-openai' }, 'API', gwApi),
+    h('label', { title: 'Sent with every request to the gateway, e.g. tenant or routing headers' }, 'Headers', gwHeaders), gwTest, gwInfo);
+  const model = h('input', { id: 'aiModel', spellcheck: 'false', list: 'aiModelList', style: { width: '190px' } });
   const effort = h('select', { id: 'aiEffort', title: 'Reasoning effort' },
     ...['low', 'medium', 'high', 'xhigh', 'max'].map(e => h('option', { value: e, text: e })));
   const key = h('input', { id: 'aiKey', type: 'password', placeholder: 'API key', spellcheck: 'false', autocomplete: 'off', style: { width: '220px' } });
@@ -200,16 +282,57 @@ export async function initAI(context) {
     model.value = currentModel();
     effort.value = cfg.effort;
     key.value = keys[cfg.provider] || '';
-    key.placeholder = cfg.provider === 'anthropic' ? 'Anthropic API key (sk-ant-…)' : 'OpenAI API key (sk-…)';
+    key.placeholder = { anthropic: 'Anthropic API key (sk-ant-…)', openai: 'OpenAI API key (sk-…)' }[cfg.provider] || 'Gateway API key (optional)';
+    const g = cfg.gateways[cfg.provider];
+    gwRow.hidden = !g;
+    if (g) {
+      gwUrl.value = g.baseUrl; gwAuth.value = g.auth; gwApi.value = g.api === 'responses' ? 'responses' : 'chat'; gwHeaders.value = g.headers;
+      gwRow.querySelector('.ai-gw-openai').hidden = KIND[cfg.provider] !== 'openai';
+      paintGw();
+    }
     remember.checked = cfg.remember;
     approve.checked = cfg.approveReplays;
     region.value = cfg.openaiRegion in OPENAI_HOSTS ? cfg.openaiRegion : 'us';
     regionLabel.hidden = cfg.provider !== 'openai';
     daybreak.value = cfg.daybreak;
   };
+  const gwApiOf = () => (KIND[cfg.provider] === 'anthropic' ? 'messages' : cfg.gateways[cfg.provider].api);
+  const paintGw = () => {
+    const g = cfg.gateways[cfg.provider];
+    const url = gatewayEndpoint(g.baseUrl, gwApiOf());
+    gwInfo.textContent = url ? '→ POST ' + url : 'Set the gateway base URL';
+    gwInfo.className = 'small mono ' + (url && /^http:\/\//i.test(url) && !/^http:\/\/(localhost|127\.|\[::1\])/i.test(url) ? 'err' : 'muted');
+    if (gwInfo.className.includes('err')) gwInfo.textContent += '  — plain http: the key is sent unencrypted';
+  };
+  const gwSave = () => {
+    const g = cfg.gateways[cfg.provider];
+    if (!g) return;
+    Object.assign(g, { baseUrl: gwUrl.value.trim(), auth: gwAuth.value, headers: gwHeaders.value, api: KIND[cfg.provider] === 'openai' ? gwApi.value : 'messages' });
+    paintGw(); saveConfig();
+    if (chat?.messages.length || chat?.input.length || chat?.cc.length) newChat();
+  };
+  for (const el of [gwUrl, gwAuth, gwApi, gwHeaders]) el.addEventListener('change', gwSave);
+  gwUrl.addEventListener('input', () => { cfg.gateways[cfg.provider].baseUrl = gwUrl.value.trim(); paintGw(); });
+  gwTest.addEventListener('click', async () => {
+    const g = cfg.gateways[cfg.provider];
+    const url = gatewayEndpoint(g.baseUrl, 'models');
+    if (!url) { toast('Set the gateway base URL'); return; }
+    gwInfo.textContent = 'Testing ' + url + ' …';
+    try {
+      const headers = authHeaders(cfg.provider, keys[cfg.provider]);
+      if (KIND[cfg.provider] === 'anthropic') { headers['anthropic-version'] = ANTHROPIC_VERSION; headers['anthropic-dangerous-direct-browser-access'] = 'true'; }
+      const r = await fetch(url, { headers });
+      const j = await r.json().catch(() => null);
+      const ids = (j?.data || j?.models || []).map(m => m.id || m.name).filter(Boolean);
+      models.innerHTML = '';
+      for (const id of ids.slice(0, 500)) models.append(h('option', { value: id }));
+      gwInfo.textContent = r.ok ? `OK · ${ids.length} model${ids.length === 1 ? '' : 's'}${ids.length ? ' (pick one in Model)' : ''}` : `HTTP ${r.status}: ${String(j?.error?.message || j?.message || r.statusText).slice(0, 200)}`;
+      gwInfo.className = 'small mono ' + (r.ok ? 'ok' : 'err');
+    } catch (err) { gwInfo.textContent = 'Failed: ' + err.message; gwInfo.className = 'small mono err'; }
+  });
   daybreak.addEventListener('change', () => { cfg.daybreak = daybreak.value; saveConfig(); });
   region.addEventListener('change', () => { cfg.openaiRegion = region.value; saveConfig(); });
-  provider.addEventListener('change', () => { cfg.provider = provider.value; syncUi(); saveConfig(); if (chat?.messages.length || chat?.input.length) newChat(); });
+  provider.addEventListener('change', () => { cfg.provider = provider.value; models.innerHTML = ''; syncUi(); saveConfig(); if (chat?.messages.length || chat?.input.length || chat?.cc.length) newChat(); });
   model.addEventListener('change', () => { cfg.models[cfg.provider] = model.value.trim() || DEFAULT_MODELS[cfg.provider]; saveConfig(); });
   effort.addEventListener('change', () => { cfg.effort = effort.value; saveConfig(); });
   key.addEventListener('change', () => { keys[cfg.provider] = key.value.trim(); saveConfig(); toast('Key saved' + (cfg.remember ? '' : ' for this browser session')); });
@@ -233,7 +356,7 @@ export async function initAI(context) {
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
   sendBtn.addEventListener('click', send);
   stopBtn.addEventListener('click', () => running?.abort());
-  root.append(bar, log, h('div', { id: 'aiComposer' }, input, h('div', { class: 'ai-btns' }, sendBtn, stopBtn)));
+  root.append(bar, gwRow, models, log, h('div', { id: 'aiComposer' }, input, h('div', { class: 'ai-btns' }, sendBtn, stopBtn)));
   log.addEventListener('click', (e) => {
     const a = e.target.closest('a[data-entry]');
     if (a) { e.preventDefault(); ctx.selectEntry(+a.dataset.entry); }
@@ -529,10 +652,12 @@ async function send() {
   const input = $('#aiInput');
   const text = input.value.trim();
   if (!text || running) return;
-  const key = keys[cfg.provider];
-  if (!key) { toast('Enter an API key first'); $('#aiKey').focus(); return; }
+  const key = keys[cfg.provider] || '';
+  const gw = cfg.gateways[cfg.provider];
+  if (gw && !gatewayEndpoint(gw.baseUrl, 'messages')) { toast('Set the gateway base URL first'); $('#aiGwUrl').focus(); return; }
+  if (!key && !(gw && (gw.auth === 'none' || gw.headers.trim()))) { toast('Enter an API key first'); $('#aiKey').focus(); return; }
   if (chat.provider !== cfg.provider || chat.model !== currentModel()) {
-    if (chat.messages.length || chat.input.length) { newChat(); }
+    if (chat.messages.length || chat.input.length || chat.cc.length) { newChat(); }
     chat.provider = cfg.provider; chat.model = currentModel();
   }
   input.value = '';
@@ -540,7 +665,8 @@ async function send() {
   running = new AbortController();
   $('#aiSend').disabled = true; $('#aiStop').disabled = false;
   try {
-    if (cfg.provider === 'anthropic') await anthropicLoop(text, key);
+    if (KIND[cfg.provider] === 'anthropic') await anthropicLoop(text, key);
+    else if (gw && gw.api !== 'responses') await chatCompletionsLoop(text, key);
     else await openaiLoop(text, key);
   } catch (err) {
     if (err.name === 'AbortError' || running.signal.aborted) addItem('info', 'Stopped.');
@@ -607,21 +733,26 @@ async function anthropicTurn(key, onBlock) {
     body.thinking = { type: 'adaptive', display: 'summarized' };
     body.output_config = { effort: cfg.effort };
   }
+  const gw = cfg.gateways[chat.provider];
   const headers = {
-    'content-type': 'application/json',
-    'x-api-key': key,
+    ...authHeaders(chat.provider, key),
     'anthropic-version': ANTHROPIC_VERSION,
     'anthropic-dangerous-direct-browser-access': 'true',
   };
-  if (supportsFallbacks(model)) {
+  // Server-side fallback is an Anthropic API feature; not sent to gateways.
+  if (!gw && supportsFallbacks(model)) {
     body.fallbacks = 'default';
     headers['anthropic-beta'] = 'server-side-fallback-2026-07-01';
   }
-  const resp = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers, body: JSON.stringify(body), signal: running.signal });
-  if (!resp.ok) {
-    let msg = `HTTP ${resp.status}`;
-    try { const j = await resp.json(); msg += ': ' + (j.error?.message || JSON.stringify(j)); } catch {}
-    throw new Error(msg);
+  const url = gw ? gatewayEndpoint(gw.baseUrl, 'messages') : 'https://api.anthropic.com/v1/messages';
+  const { resp, dropped } = await postJson(url, headers, body);
+  if (dropped.length) addItem('info', `Gateway rejected ${escapeHtml(dropped.join(', '))}; retried without ${dropped.length === 1 ? 'it' : 'them'}.`);
+  if (!/event-stream/i.test(resp.headers.get('content-type') || '')) {
+    // Some gateways ignore stream:true and answer with a plain Messages JSON body.
+    const j = await resp.json();
+    const blocks = (j.content || []).map(b => structuredClone(b));
+    blocks.forEach((b, i) => { onBlock(i, b, 'start'); onBlock(i, b, 'stop'); });
+    return { blocks, stop: j.stop_reason, stopDetails: j.stop_details, usage: j.usage || {} };
   }
   const blocks = [];
   let stop = null, stopDetails = null, usage = {};
@@ -721,10 +852,19 @@ async function openaiLoop(text, key) {
       tools: TOOLS.map(t => ({ type: 'function', name: t.name, description: t.description, parameters: t.input_schema, strict: false })),
       reasoning: { effort: openaiEffort(cfg.effort), summary: 'auto' },
     };
-    if (DAYBREAK_VALUES.includes(cfg.daybreak)) body.access_programs = { cyber: cfg.daybreak };
+    const gw = cfg.gateways[chat.provider];
+    if (!gw && DAYBREAK_VALUES.includes(cfg.daybreak)) body.access_programs = { cyber: cfg.daybreak };
     let resp, j;
     try {
-      for (let attempt = 0; attempt < 3; attempt++) {
+      if (gw) {
+        // Custom gateway: no regional hosts / Daybreak handling; optional fields dropped when the gateway rejects them.
+        try {
+          const r = await postJson(gatewayEndpoint(gw.baseUrl, 'responses'), authHeaders(chat.provider, key), body);
+          resp = r.resp; j = await resp.json().catch(() => ({}));
+          if (r.dropped.length) addItem('info', `Gateway rejected ${escapeHtml(r.dropped.join(', '))}; retried without ${r.dropped.length === 1 ? 'it' : 'them'}.`);
+        } catch (err) { if (!err.status) throw err; resp = { ok: false, status: err.status }; j = err.json && Object.keys(err.json).length ? err.json : { error: { message: err.message } }; }
+      }
+      for (let attempt = 0; !gw && attempt < 3; attempt++) {
         const base = OPENAI_HOSTS[cfg.openaiRegion] || OPENAI_HOSTS.us;
         resp = await fetch(base + '/v1/responses', {
           method: 'POST',
@@ -786,6 +926,54 @@ async function openaiLoop(text, key) {
       try { args = c.arguments ? JSON.parse(c.arguments) : {}; } catch { invalid = true; }
       const r = running.signal.aborted ? { text: 'Cancelled by the user.', isError: true } : await execTool(c.name, args, invalid);
       chat.input.push({ type: 'function_call_output', call_id: c.call_id, output: r.isError ? 'ERROR: ' + r.text : r.text });
+    }
+    if (running.signal.aborted) throw new DOMException('aborted', 'AbortError');
+  }
+  addItem('info', `Stopped after ${MAX_ITERATIONS} tool rounds.`);
+}
+
+// ---- OpenAI-compatible gateway (Chat Completions)
+
+async function chatCompletionsLoop(text, key) {
+  const gw = cfg.gateways[chat.provider];
+  const url = gatewayEndpoint(gw.baseUrl, 'chat');
+  if (!chat.cc.length) chat.cc.push({ role: 'system', content: SYSTEM_PROMPT });
+  chat.cc.push({ role: 'user', content: text });
+  for (let iter = 0; iter < MAX_ITERATIONS; iter++) {
+    const thinkingEl = addItem('thinking', 'Thinking…');
+    const body = {
+      model: chat.model,
+      messages: chat.cc,
+      tools: TOOLS.map(t => ({ type: 'function', function: { name: t.name, description: t.description, parameters: t.input_schema } })),
+      tool_choice: 'auto',
+      reasoning_effort: openaiEffort(cfg.effort),
+    };
+    let j;
+    try {
+      const r = await postJson(url, authHeaders(chat.provider, key), body);
+      j = await r.resp.json();
+      if (r.dropped.length) addItem('info', `Gateway rejected ${escapeHtml(r.dropped.join(', '))}; retried without ${r.dropped.length === 1 ? 'it' : 'them'}.`);
+    } finally { thinkingEl.remove(); }
+    if (j.error) throw new Error(String(j.error.message || JSON.stringify(j.error)));
+    const choice = j.choices?.[0];
+    const msg = choice?.message;
+    if (!msg) throw new Error('Gateway returned no message: ' + JSON.stringify(j).slice(0, 500));
+    const reasoning = msg.reasoning_content || msg.reasoning;
+    if (typeof reasoning === 'string' && reasoning.trim()) addItem('thinking', '').textContent = reasoning;
+    const content = Array.isArray(msg.content) ? msg.content.map(c => c.text || '').join('') : msg.content;
+    if (content) addItem('assistant', md(content));
+    if (msg.refusal) addItem('error', 'Refusal: ' + escapeHtml(msg.refusal));
+    const calls = msg.tool_calls || [];
+    // Echo the assistant turn back unchanged (minus reasoning fields some servers reject on input).
+    chat.cc.push({ role: 'assistant', content: content || null, ...(calls.length ? { tool_calls: calls } : {}) });
+    if (j.usage) addItem('usage', escapeHtml(usageLine({ input_tokens: j.usage.prompt_tokens, output_tokens: j.usage.completion_tokens, cache_read_input_tokens: j.usage.prompt_tokens_details?.cached_tokens })));
+    if (choice.finish_reason === 'length') { addItem('info', 'Stopped: reached the output token limit.'); return; }
+    if (!calls.length) return;
+    for (const c of calls) {
+      let args = null, invalid = false;
+      try { args = c.function?.arguments ? JSON.parse(c.function.arguments) : {}; } catch { invalid = true; }
+      const r = running.signal.aborted ? { text: 'Cancelled by the user.', isError: true } : await execTool(c.function?.name, args, invalid);
+      chat.cc.push({ role: 'tool', tool_call_id: c.id, content: r.isError ? 'ERROR: ' + r.text : r.text });
     }
     if (running.signal.aborted) throw new DOMException('aborted', 'AbortError');
   }
