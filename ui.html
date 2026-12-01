@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Chrome Proxy</title>
+  <link rel="icon" href="icons/icon32.png">
+  <link rel="stylesheet" href="vendor/hljs-dark.min.css">
+  <link rel="stylesheet" href="ui.css">
+  <script src="vendor/beautify.min.js"></script>
+  <script src="vendor/beautify-css.min.js"></script>
+  <script src="vendor/beautify-html.min.js"></script>
+  <script src="vendor/highlight.min.js"></script>
+  <script type="module" src="ui.js"></script>
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand"><img src="icons/icon32.png" alt=""><span>Chrome Proxy</span></div>
+    <nav id="mainTabs">
+      <button data-view="history" class="active">HTTP History <span id="histCount" class="pill">0</span></button>
+      <button data-view="intercept">Intercept <span id="icCount" class="pill">0</span></button>
+      <button data-view="repeater">Repeater <span id="repCount" class="pill">0</span></button>
+      <button data-view="pm">postMessage <span id="pmCount" class="pill">0</span></button>
+      <button data-view="ai">AI Assistant</button>
+      <button data-view="settings">Settings</button>
+    </nav>
+    <div class="spacer"></div>
+    <button id="pauseBtn" class="btn" title="Pause/resume capturing new requests">⏸ Pause</button>
+    <span id="captureState" class="state on">● Capturing</span>
+  </header>
+
+  <div id="notice" hidden></div>
+
+  <!-- ===================== HISTORY ===================== -->
+  <main id="view-history" class="view active">
+    <aside id="sidebar">
+      <section>
+        <h3>Tracked tabs <button id="stopAllBtn" class="mini" title="Stop tracking all tabs and detach debugger">Stop all</button></h3>
+        <div id="tabTree"></div>
+        <select id="addTabSelect" title="Start tracking another open tab"><option value="">+ Track another tab…</option></select>
+      </section>
+      <section class="grow">
+        <h3>Hosts <input id="hostFilter" placeholder="filter" spellcheck="false"></h3>
+        <div id="hostList"></div>
+      </section>
+    </aside>
+
+    <div id="historyMain">
+      <div id="toolbar">
+        <div class="search">
+          <input id="search" type="text" spellcheck="false" autocomplete="off"
+                 placeholder='Search…  e.g. token  host:api.example.com  status:4xx  method:POST  -type:Script  "exact phrase"'>
+          <button id="optCase" class="toggle" title="Match case">Aa</button>
+          <button id="optRegex" class="toggle" title="Regular expression">.*</button>
+          <button id="optBodies" class="toggle" title="Also search response bodies (slower)">Bodies</button>
+        </div>
+        <div id="typeChips" class="chips"></div>
+        <div class="spacer"></div>
+        <span id="filterInfo" class="muted"></span>
+        <button id="reloadBtn" class="btn" title="Reload the selected/root tracked tab to capture the initial page load">⟳ Reload tab</button>
+        <button id="clearBtn" class="btn danger" title="Delete all captured history">🗑 Clear</button>
+      </div>
+
+      <div id="split-v" class="split-v">
+        <div id="tableWrap">
+          <div id="tableHead" class="row head"></div>
+          <div id="tableBody" tabindex="0"><div id="tableSpacer"></div></div>
+        </div>
+        <div class="gutter-h" data-resize="table"></div>
+        <div id="detail" class="split-h">
+          <div id="reqPane" class="pane"></div>
+          <div class="gutter-v" data-resize="detail"></div>
+          <div id="respPane" class="pane"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================== REPEATER ===================== -->
+  <main id="view-repeater" class="view">
+    <div id="repTabs" class="subtabs"></div>
+    <div id="repBody">
+      <div id="repEmpty" class="empty">
+        <p>No repeater tabs yet.</p>
+        <p class="muted">Right-click a request in HTTP History → <b>Send to Repeater</b> (or select it and press <kbd>Ctrl/⌘ R</kbd>), or
+          <button id="repNewBlank" class="btn">create a blank request</button></p>
+      </div>
+      <div id="wsrMain" hidden></div>
+      <div id="repMain" hidden>
+        <div id="repToolbar" class="toolbar">
+          <button id="repSend" class="btn primary" title="Ctrl/⌘ + Enter">Send ▶</button>
+          <button id="repCancel" class="btn" disabled>Cancel</button>
+          <button id="repPrev" class="btn" title="Previous in this tab's history">‹</button>
+          <button id="repNext" class="btn" title="Next in this tab's history">›</button>
+          <span id="repHistPos" class="muted"></span>
+          <label title="Scheme used when the request line is a path">Scheme
+            <select id="repScheme"><option>https</option><option>http</option></select></label>
+          <label><input type="checkbox" id="repFollow"> Follow redirects</label>
+          <label>Timeout <input id="repTimeout" type="number" min="1" max="600" value="60" style="width:52px">s</label>
+          <label title="Before sending, replace an older Authorization: Bearer JWT with the newest token in the JWT jar for the same issuer + sub"><input type="checkbox" id="repJwt"> Refresh JWT</label>
+          <button id="repJarBtn" class="btn" title="Latest JWTs seen per user (sub)">🔑 JWT jar <span id="jarCount" class="pill">0</span></button>
+          <div class="spacer"></div>
+          <span id="repTarget" class="muted mono"></span>
+          <div class="menuwrap">
+            <button id="repCopyBtn" class="btn">Copy as ▾</button>
+          </div>
+        </div>
+        <div class="split-h" id="repSplit">
+          <div class="pane" id="repReqPane">
+            <div class="pane-head"><span class="pane-title">Request</span>
+              <span class="muted small">Edit freely — the Host header decides the target. Content-Length is recomputed.</span></div>
+            <textarea id="repEditor" spellcheck="false" wrap="off"></textarea>
+          </div>
+          <div class="gutter-v" data-resize="rep"></div>
+          <div class="pane" id="repRespPane"></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- ===================== INTERCEPT ===================== -->
+  <main id="view-intercept" class="view"></main>
+
+  <!-- ===================== POSTMESSAGE ===================== -->
+  <main id="view-pm" class="view"></main>
+
+  <!-- ===================== AI ===================== -->
+  <main id="view-ai" class="view"></main>
+
+  <!-- ===================== SETTINGS ===================== -->
+  <main id="view-settings" class="view">
+    <div class="settings">
+      <div class="card wide" id="memCard">
+        <div class="card-head">
+          <h2>Memory &amp; storage</h2>
+          <span id="memUpdated" class="muted small"></span>
+          <div class="spacer"></div>
+          <button id="memRefresh" class="btn">⟳ Refresh</button>
+        </div>
+        <div id="memStats" class="memgrid"></div>
+        <table class="kv memtabs" id="memTabs"></table>
+        <p class="muted small">Estimates. "Extension" figures are measured in the extension; Chrome's own network buffers for each
+          tracked tab live inside that tab's process (up to the cap shown) and are freed by <b>Release Chrome buffers</b> or by clearing.
+          Exact per-process RAM is in Chrome's Task Manager (<kbd>⇧ Esc</kbd> on Windows / <kbd>Window → Task Manager</kbd> on macOS).</p>
+        <div class="actions">
+          <button id="memClearHistory" class="btn danger">🗑 Clear history (all tabs)</button>
+          <button id="memRelease" class="btn">Release Chrome buffers</button>
+          <button id="memClearAll" class="btn danger">💣 Clear everything</button>
+          <span class="muted small">"Clear everything" = history of all tabs + response bodies + Repeater tabs + AI chat + Chrome buffers. Settings and API keys are kept.</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Scope</h2>
+        <p class="muted">When non-empty, <b>only</b> requests matching one of these patterns are captured. One per line.</p>
+        <textarea id="setScope" rows="6" spellcheck="false" placeholder="example.com&#10;*.internal.corp&#10;api.example.com/v2/*"></textarea>
+      </div>
+      <div class="card">
+        <h2>Excluded domains / URLs</h2>
+        <p class="muted">Matching requests are never captured, and existing matches are removed. One per line. Tip: right-click any history row to exclude it.</p>
+        <textarea id="setExcluded" rows="6" spellcheck="false" placeholder="google-analytics.com&#10;*.doubleclick.net&#10;example.com/telemetry/*&#10;~regex-against-full-url"></textarea>
+      </div>
+      <div class="card">
+        <h2>Excluded resource types</h2>
+        <div id="setTypes" class="checks"></div>
+      </div>
+      <div class="card">
+        <h2>Excluded file extensions</h2>
+        <p class="muted">Comma or space separated (matched against the URL path).</p>
+        <input id="setExt" type="text" spellcheck="false" placeholder="png jpg gif svg woff2 map">
+        <div class="presets">
+          <button class="mini" data-ext="png jpg jpeg gif webp svg ico avif bmp">+ images</button>
+          <button class="mini" data-ext="woff woff2 ttf otf eot">+ fonts</button>
+          <button class="mini" data-ext="css">+ css</button>
+          <button class="mini" data-ext="js mjs map">+ js</button>
+          <button class="mini" data-ext="mp4 webm mp3 ogg wav m3u8 ts">+ media</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Limits &amp; behaviour</h2>
+        <div class="grid2">
+          <label>Max history entries <input id="setMaxEntries" type="number" min="100" max="100000"></label>
+          <label>Max body per response (KB) <input id="setMaxBody" type="number" min="1" max="102400"></label>
+          <label>Max total body storage (MB) <input id="setMaxTotal" type="number" min="10" max="10000"></label>
+          <label><input id="setCaptureBodies" type="checkbox"> Capture response bodies</label>
+          <label><input id="setTrackChildren" type="checkbox"> Also track tabs/popups opened from tracked tabs</label>
+          <label><input id="setPmCapture" type="checkbox"> Capture postMessage traffic and message listeners (all frames)</label>
+          <label><input id="setPmSinks" type="checkbox"> postMessage sink monitoring (flag message data reaching DOM/JS sinks)</label>
+          <label><input id="setWsControl" type="checkbox"> WebSocket control (send / simulate / intercept / match &amp; replace on page sockets)</label>
+        </div>
+        <p class="muted small">postMessage and WebSocket control settings apply to tabs attached after saving — stop and re-track a tab (or reopen it) to change instrumentation.</p>
+        <p class="muted small">Captured data lives in an IndexedDB that is wiped every time the browser starts. Settings persist.</p>
+        <p id="statsLine" class="muted small"></p>
+      </div>
+      <div class="actions">
+        <button id="saveSettings" class="btn primary">Save &amp; apply</button>
+        <span id="saveMsg" class="muted"></span>
+      </div>
+    </div>
+  </main>
+
+  <div id="ctxMenu" class="ctx" hidden></div>
+  <div id="toast" hidden></div>
+</body>
+</html>
